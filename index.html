@@ -73,7 +73,7 @@ tr.ok{background:var(--ok)} tr.warn{background:var(--warn)} tr.bad{background:va
   <h2>1. Importa ordine PDF</h2>
   <div class="drop">
     <input id="pdfFile" type="file" accept="application/pdf">
-    <div class="small" style="margin-top:8px">Il riconoscimento automatico gestisce Sweden &amp; Martina e Nexxta.</div>
+    <div class="small" style="margin-top:8px">Il riconoscimento automatico gestisce Sweden &amp; Martina, Nexxta, DP Zero e Prodent Italia.</div>
   </div>
   <div id="status" class="notice">Puoi anche usare direttamente l’esempio già caricato.</div>
 </section>
@@ -708,6 +708,108 @@ $('#shareWhatsapp').addEventListener('click', async ()=>{
   }
 });
 
+// Prodent Italia: read the actual table positions, including landscape PDFs.
+function parseProdentOrder(text, pages){
+  const compact = text.replace(/\s+/g,' ').trim();
+  if(!/PRODENT\s+ITALIA\s+S\.?\s*r\.?\s*l\.?/i.test(compact) ||
+     !/ORDINE per MAG\./i.test(compact) || !/Processing Date/i.test(compact)) return null;
+
+  const moneyIT = s => Number(String(s).replace(/\./g,'').replace(',','.'));
+  const decimal = /^(?:\d{1,3}(?:\.\d{3})+|\d+),\d+$/;
+  const dateRe = /^\d{2}\/\d{2}\/\d{4}$/;
+  const result = {
+    order: compact.match(/Numero\s*\/\s*Number\s+(\d+)/i)?.[1] || '',
+    date: compact.match(/Data\s*\/\s*Date\s+(\d{2}\/\d{2}\/\d{4})/i)?.[1] || '',
+    payment: (compact.match(/Pagamento\s*\/\s*Terms of Payment\s+(.+?)\s+Sconto\s*\/\s*Discount/i)?.[1] || '').replace(/^[a-z]\d+\s+/i,'').trim(),
+    address: compact.match(/PRODENT\s+ITALIA\s+S\.?\s*r\.?\s*l\.?\s+(.+?)\s+tel\./i)?.[1] || '',
+    recipient:'', rows:[], warnings:[]
+  };
+  let net=null, tax=null, gross=null;
+  for(const page of pages){
+    const points = page.points.map(p=>({...p,x:p.x*842/page.width,y:p.y*595/page.height,w:p.w*842/page.width}));
+    const find = re => points.find(p=>re.test(p.str));
+    const recipientLabel=find(/^Destinatario\s*\/\s*Receiver:/i);
+    if(recipientLabel && !result.recipient){
+      const receiver=points.filter(p=>p.x>=recipientLabel.x-4 && p.y>recipientLabel.y+3 &&
+        p.y<recipientLabel.y+60 && !/^\d+$/.test(p.str))
+        .sort((a,b)=>a.y-b.y || a.x-b.x);
+      result.recipient=receiver[0]?.str || '';
+    }
+    const belowAmount = re => {
+      const label=find(re);
+      if(!label) return null;
+      const candidates=points.filter(p=>p.x+p.w >= label.x+label.w-9 && p.x>=label.x-8 &&
+        p.y>label.y+3 && p.y<label.y+23 && decimal.test(p.str))
+        .sort((a,b)=>a.y-b.y || b.x-a.x);
+      return candidates.length ? moneyIT(candidates[0].str) : null;
+    };
+    net=belowAmount(/^Imponibile\s*\/\s*Amount/i) ?? net;
+    tax=belowAmount(/^I\.V\.A\.\s*\/\s*VAT/i) ?? tax;
+    gross=belowAmount(/^Totale Documento\s*\/\s*Order Total Amount/i) ?? gross;
+    const header=find(/^Processing Date$/i) || find(/^Data Evasione$/i);
+    if(!header){ result.warnings.push('Intestazione articoli non individuata in una pagina.'); continue; }
+    const footer=find(/^Imponibile\s*\/\s*Amount/i);
+    const tablePoints=points.filter(p=>p.y>header.y+4 && (!footer || p.y<footer.y-8))
+      .sort((a,b)=>a.y-b.y || a.x-b.x);
+    const lines=[];
+    for(const point of tablePoints){
+      const last=lines[lines.length-1];
+      if(last && Math.abs(last.y-point.y)<=2.2) last.points.push(point);
+      else lines.push({y:point.y,points:[point]});
+    }
+    let previous=null;
+    for(const line of lines){
+      const cell=(min,max)=>line.points.filter(p=>p.x>=min && p.x<max)
+        .sort((a,b)=>a.x-b.x).map(p=>p.str).join(' ').trim();
+      const code=cell(0,132), supplier=cell(132,250), desc=cell(250,475);
+      const unit=cell(475,510), quantity=cell(510,555), priceTxt=cell(555,615);
+      const discounts=cell(615,680).split(/\s+/).filter(Boolean);
+      const amountTxt=cell(680,733), vatTxt=cell(733,760), date=cell(760,843);
+      if(!code && desc && !supplier && !unit && !quantity && !priceTxt && !amountTxt && !vatTxt && !date && previous && line.y-previous.y<15){
+        previous.item.desc += ' '+desc;
+        previous.y=line.y;
+        continue;
+      }
+      previous=null;
+      if(!/^[A-Z0-9][A-Z0-9._+\/-]*$/i.test(code)) continue;
+      // Do not mistake unrelated numeric codes for article lines.
+      if(!quantity && !priceTxt && !date) continue;
+      const vatMatch=vatTxt.match(/^(?:1(22|10|05|04|00)|(22|10|5|4|0))$/);
+      const discountValues=discounts.map(moneyIT);
+      if(!desc || !unit || !decimal.test(quantity) || !decimal.test(priceTxt) ||
+         !decimal.test(amountTxt) || !dateRe.test(date) || !vatMatch ||
+         discountValues.some(v=>!Number.isFinite(v) || v<0 || v>100) ||
+         discounts.some(v=>!decimal.test(v) && !/^\d+$/.test(v))){
+        result.warnings.push('Riga '+code+' non riconosciuta completamente: controlla il PDF.');
+        continue;
+      }
+      const qty=moneyIT(quantity), price=moneyIT(priceTxt), amount=moneyIT(amountTxt);
+      if(!(qty>0) || price<0){ result.warnings.push('Quantità o prezzo non valido per '+code+'.'); continue; }
+      // Sconti in cascata: e.g. 10% + 5% = 14.5% effettivo.
+      let disc=100*(1-discountValues.reduce((factor,d)=>factor*(1-d/100),1));
+      disc=Math.round(disc*1000000)/1000000;
+      if(Math.abs(qty*price*(1-disc/100)-amount)>0.05)
+        result.warnings.push('Importo riga '+code+' diverso dal PDF: verifica gli sconti.');
+      const item={code,desc,qOrd:qty,qConf:qty,price,disc,vat:Number(vatMatch[1] ?? vatMatch[2]),
+        date,status:'Disponibile',note:supplier ? 'Cod. fornitore: '+supplier : ''};
+      result.rows.push(item);
+      previous={item,y:line.y};
+    }
+  }
+  const computedNet=result.rows.reduce((sum,r)=>sum+r.qOrd*r.price*(1-r.disc/100),0);
+  const computedVat=result.rows.reduce((sum,r)=>sum+r.qOrd*r.price*(1-r.disc/100)*r.vat/100,0);
+  if(net===null || tax===null || gross===null)
+    result.warnings.push('Totali del PDF non verificabili automaticamente.');
+  else if(Math.abs(computedNet-net)>0.05 || Math.abs(computedVat-tax)>0.05 || Math.abs(computedNet+computedVat-gross)>0.05)
+    result.warnings.push('I totali calcolati non coincidono con il PDF: verificare articoli, IVA e spese.');
+  if(!result.order || !result.date || !result.payment || !result.address)
+    result.warnings.push('Alcuni dati di intestazione non sono stati rilevati.');
+  if(!result.recipient) result.warnings.push('Destinatario dell’ordine non individuato: verifica l’intestazione.');
+  if(result.recipient && !/DINTEGRA/i.test(result.recipient))
+    result.warnings.push('Il destinatario dell’ordine è '+result.recipient+', mentre questa app emette conferme intestate a Dintegra Srl. Verifica prima di generare la conferma.');
+  return result;
+}
+
 /* Lettura PDF: caricata solo quando serve, per non influire sul pulsante di stampa */
 $('#pdfFile').addEventListener('change', async e=>{
   const file=e.target.files && e.target.files[0];
@@ -719,10 +821,35 @@ $('#pdfFile').addEventListener('change', async e=>{
     pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.worker.min.mjs';
     const pdf=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise;
     let text='';
+    const pages=[];
     for(let p=1;p<=pdf.numPages;p++){
       const page=await pdf.getPage(p);
       const tc=await page.getTextContent();
       text += '\n' + tc.items.map(x=>x.str).join(' ');
+      const viewport=page.getViewport({scale:1});
+      pages.push({width:viewport.width,height:viewport.height,
+        points:tc.items.filter(x=>x.str?.trim()).map(x=>{
+          const t=pdfjsLib.Util.transform(viewport.transform,x.transform);
+          return {str:x.str.trim(),x:t[4],y:t[5],w:x.width};
+        })
+      });
+    }
+    const prodent=parseProdentOrder(text,pages);
+    if(prodent){
+      $('#cliente').value='PRODENT ITALIA S.r.l.';
+      $('#numeroOrdine').value=prodent.order;
+      $('#dataOrdine').value=prodent.date;
+      $('#dataRichiesta').value=prodent.rows[0]?.date || '';
+      $('#pagamento').value=prodent.payment;
+      $('#indirizzoCliente').value=prodent.address;
+      $('#destinazione').value='';
+      items=prodent.rows.map(normalize);
+      render();
+      const warnings=prodent.warnings;
+      if(!items.length) warnings.unshift('Nessuna riga articolo riconosciuta. Inserisci i dati manualmente.');
+      $('#status').className='notice '+(warnings.length?'warning':'success');
+      $('#status').textContent='PDF Prodent Italia: '+items.length+' righe riconosciute. '+warnings.join(' ');
+      return;
     }
     const ord=text.match(/\bOA\d{2}-\d{6}\b/);
     if(ord) $('#numeroOrdine').value=ord[0];
