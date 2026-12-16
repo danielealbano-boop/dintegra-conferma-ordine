@@ -122,7 +122,6 @@ tr.ok{background:var(--ok)} tr.warn{background:var(--warn)} tr.bad{background:va
     <div class="metric">Imponibile confermato<b id="totConf">€ 0,00</b></div>
     <div class="metric">IVA<b id="totVat">€ 0,00</b></div>
     <div class="metric">Totale documento<b id="totGross">€ 0,00</b></div>
-    <div class="metric">Totale originale<b id="totOrig">€ 0,00</b></div>
     <div class="metric">Differenza<b id="totDiff">€ 0,00</b></div>
     <div class="metric">Righe modificate<b id="modCount">0</b></div>
   </div>
@@ -761,19 +760,43 @@ function parseProdentOrder(text, pages){
     for(const line of lines){
       const cell=(min,max)=>line.points.filter(p=>p.x>=min && p.x<max)
         .sort((a,b)=>a.x-b.x).map(p=>p.str).join(' ').trim();
-      const code=cell(0,132), supplier=cell(132,250), desc=cell(250,475);
-      const unit=cell(475,510), quantity=cell(510,555), priceTxt=cell(555,615);
-      const discounts=cell(615,680).split(/\s+/).filter(Boolean);
-      const amountTxt=cell(680,733), vatTxt=cell(733,760), date=cell(760,843);
+      let code=cell(0,132), supplier=cell(132,250), desc=cell(250,475);
+      let unit=cell(475,510), quantity=cell(510,555), priceTxt=cell(555,615);
+      let discounts=cell(615,680).split(/\s+/).filter(Boolean);
+      let amountTxt=cell(680,733), vatTxt=cell(733,760), date=cell(760,843);
       if(!code && desc && !supplier && !unit && !quantity && !priceTxt && !amountTxt && !vatTxt && !date && previous && line.y-previous.y<15){
         previous.item.desc += ' '+desc;
         previous.y=line.y;
         continue;
       }
       previous=null;
-      if(!/^[A-Z0-9][A-Z0-9._+\/-]*$/i.test(code)) continue;
-      // Do not mistake unrelated numeric codes for article lines.
-      if(!quantity && !priceTxt && !date) continue;
+      const rowText=line.points.slice().sort((a,b)=>a.x-b.x).map(p=>p.str).join(' ').replace(/\s+/g,' ').trim();
+      const codeMatch=rowText.match(/^([A-Z0-9][A-Z0-9._+\/-]*)\s+/i);
+      if(!codeMatch) continue;
+      code=codeMatch[1];
+      // PDF.js can combine adjacent columns into one text item. Parse the row
+      // from its end instead of assuming that each PDF text item is one field.
+      const number=String.raw`(?:\d{1,3}(?:\.\d{3})+|\d+),\d+`;
+      const tail=String.raw`\s+([A-Z][A-Z.]{0,8})\s+(${number})\s+(${number})\s+(?:((${number}|\d+))\s+)?(?:((${number}|\d+))\s+)?(${number})\s+(\d{1,3})\s+(\d{2}/\d{2}/\d{4})`;
+      const prefix=String.raw`^([A-Z0-9][A-Z0-9._+/-]*)\s+(.+?)`;
+      const wholeRow=new RegExp(prefix+tail+'$','i');
+      let match=rowText.match(wholeRow);
+      // If the row was split over separate baselines by the PDF renderer,
+      // use the original text stream restricted to this detected item code.
+      if(!match && (dateRe.test(date) || quantity || priceTxt || /\d+,\d{3}/.test(rowText))){
+        const escaped=code.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+        const rawRow=new RegExp('(?:^|\\s)('+escaped+')\\s+(.{1,260}?)'+tail+'(?=\\s|$)','i');
+        match=(page.raw||compact).replace(/\s+/g,' ').match(rawRow);
+      }
+      if(match){
+        let description=match[2].trim();
+        if(supplier && description.startsWith(supplier+' ')) description=description.slice(supplier.length).trim();
+        else supplier='';
+        desc=description;
+        unit=match[3]; quantity=match[4]; priceTxt=match[5];
+        discounts=[match[6],match[8]].filter(Boolean);
+        amountTxt=match[10]; vatTxt=match[11]; date=match[12];
+      } else if(!quantity && !priceTxt && !date) continue;
       const vatMatch=vatTxt.match(/^(?:1(22|10|05|04|00)|(22|10|5|4|0))$/);
       const discountValues=discounts.map(moneyIT);
       if(!desc || !unit || !decimal.test(quantity) || !decimal.test(priceTxt) ||
@@ -825,9 +848,10 @@ $('#pdfFile').addEventListener('change', async e=>{
     for(let p=1;p<=pdf.numPages;p++){
       const page=await pdf.getPage(p);
       const tc=await page.getTextContent();
-      text += '\n' + tc.items.map(x=>x.str).join(' ');
+      const raw=tc.items.map(x=>x.str).join(' ');
+      text += '\n' + raw;
       const viewport=page.getViewport({scale:1});
-      pages.push({width:viewport.width,height:viewport.height,
+      pages.push({width:viewport.width,height:viewport.height,raw,
         points:tc.items.filter(x=>x.str?.trim()).map(x=>{
           const t=pdfjsLib.Util.transform(viewport.transform,x.transform);
           return {str:x.str.trim(),x:t[4],y:t[5],w:x.width};
