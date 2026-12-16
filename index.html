@@ -803,7 +803,7 @@ function parseProdentOrder(text, pages){
          !decimal.test(amountTxt) || !dateRe.test(date) || !vatMatch ||
          discountValues.some(v=>!Number.isFinite(v) || v<0 || v>100) ||
          discounts.some(v=>!decimal.test(v) && !/^\d+$/.test(v))){
-        result.warnings.push('Riga '+code+' non riconosciuta completamente: controlla il PDF.');
+        result.warnings.push('Riga '+code+' non riconosciuta completamente: '+rowText+' | Campi: '+JSON.stringify({code,desc,unit,quantity,priceTxt,discounts,amountTxt,vatTxt,date})+' | Testo: '+(page.raw||compact).slice((page.raw||compact).indexOf(code),(page.raw||compact).indexOf(code)+210));
         continue;
       }
       const qty=moneyIT(quantity), price=moneyIT(priceTxt), amount=moneyIT(amountTxt);
