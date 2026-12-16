@@ -771,13 +771,17 @@ function parseProdentOrder(text, pages){
       }
       previous=null;
       const rowText=line.points.slice().sort((a,b)=>a.x-b.x).map(p=>p.str).join(' ').replace(/\s+/g,' ').trim();
-      const codeMatch=rowText.match(/^([A-Z0-9][A-Z0-9._+\/-]*)\s+/i);
+      const codeMatch=rowText.match(/^(\d+|[A-Z0-9][A-Z0-9._+\/-]{2,})\s+/i);
       if(!codeMatch) continue;
       code=codeMatch[1];
       // PDF.js can combine adjacent columns into one text item. Parse the row
       // from its end instead of assuming that each PDF text item is one field.
-      const number=String.raw`(?:\d{1,3}(?:\.\d{3})+|\d+),\d+`;
-      const tail=String.raw`\s+([A-Z][A-Z.]{0,8})\s+(${number})\s+(${number})\s+(?:((${number}|\d+))\s+)?(?:((${number}|\d+))\s+)?(${number})\s+(\d{1,3})\s+(\d{2}/\d{2}/\d{4})`;
+      const integer=String.raw`(?:\d{1,3}(?:\.\d{3})+|\d+)`;
+      // Each numeric column has its own precision. Spaces inserted by the
+      // PDF font/text layer within a decimal are not column delimiters.
+      const fixedDecimal=n=>String.raw`${integer},\s*\d(?:\s*\d){${n-1}}`;
+      const discountNumber=String.raw`(?:${fixedDecimal(2)}|\d+)`;
+      const tail=String.raw`\s+([A-Z][A-Z.]{0,8})\s+(${fixedDecimal(3)})\s+(${fixedDecimal(5)})\s+(?:(${discountNumber})\s+)?(?:(${discountNumber})\s+)?(${fixedDecimal(2)})\s+(\d{1,3})\s+(\d{2}/\d{2}/\d{4})`;
       const prefix=String.raw`^([A-Z0-9][A-Z0-9._+/-]*)\s+(.+?)`;
       const wholeRow=new RegExp(prefix+tail+'$','i');
       let match=rowText.match(wholeRow);
@@ -794,16 +798,21 @@ function parseProdentOrder(text, pages){
         else supplier='';
         desc=description;
         unit=match[3]; quantity=match[4]; priceTxt=match[5];
-        discounts=[match[6],match[8]].filter(Boolean);
-        amountTxt=match[10]; vatTxt=match[11]; date=match[12];
+        discounts=[match[6],match[7]].filter(Boolean);
+        amountTxt=match[8]; vatTxt=match[9]; date=match[10];
       } else if(!quantity && !priceTxt && !date) continue;
+      // Restore numbers whose glyphs were split into separate text items.
+      const cleanNumeric = value=>String(value).replace(/\s+/g,'');
+      quantity=cleanNumeric(quantity); priceTxt=cleanNumeric(priceTxt);
+      amountTxt=cleanNumeric(amountTxt); vatTxt=cleanNumeric(vatTxt); date=cleanNumeric(date);
+      discounts=discounts.map(cleanNumeric);
       const vatMatch=vatTxt.match(/^(?:1(22|10|05|04|00)|(22|10|5|4|0))$/);
       const discountValues=discounts.map(moneyIT);
       if(!desc || !unit || !decimal.test(quantity) || !decimal.test(priceTxt) ||
          !decimal.test(amountTxt) || !dateRe.test(date) || !vatMatch ||
          discountValues.some(v=>!Number.isFinite(v) || v<0 || v>100) ||
          discounts.some(v=>!decimal.test(v) && !/^\d+$/.test(v))){
-        result.warnings.push('Riga '+code+' non riconosciuta completamente: '+rowText+' | Campi: '+JSON.stringify({code,desc,unit,quantity,priceTxt,discounts,amountTxt,vatTxt,date})+' | Testo: '+(page.raw||compact).slice((page.raw||compact).indexOf(code),(page.raw||compact).indexOf(code)+210));
+        result.warnings.push('Riga '+code+' non riconosciuta completamente: controlla il PDF.');
         continue;
       }
       const qty=moneyIT(quantity), price=moneyIT(priceTxt), amount=moneyIT(amountTxt);
